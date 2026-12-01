@@ -8,6 +8,7 @@ import asyncio
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections import deque
 from dataclasses import dataclass
@@ -169,6 +170,16 @@ voice_locks: dict[int, asyncio.Lock] = {}
 # the configured stay channel for that server until the bot restarts.
 vc_override: dict[int, int] = {}
 
+# Rejoining the instant the bot is disconnected races with discord.py's own reconnect
+# logic: the "left voice" event of the previous disconnect arrives while the new
+# connection is starting, discord.py takes it for a fresh forced disconnect and gives up
+# 30 seconds later, which triggers another rejoin, and so on forever. So rejoins wait a
+# few seconds first and back off when they keep failing.
+REJOIN_DELAY = 5  # seconds to wait before the first rejoin attempt
+REJOIN_MAX_DELAY = 60  # the wait doubles after every failed attempt, up to this
+rejoin_tasks: dict[int, asyncio.Task] = {}  # guild id -> rejoin that is waiting
+rejoin_attempts: dict[int, int] = {}  # guild id -> attempts since the bot was last stable
+
 
 def _lock_for(vc_id: int) -> asyncio.Lock:
     if vc_id not in voice_locks:
@@ -225,6 +236,8 @@ async def ensure_stay_voice_channel(vc_id: int) -> None:
             if voice_client and voice_client.is_connected():
                 if voice_client.channel and voice_client.channel.id != channel.id:
                     await voice_client.move_to(channel)
+                else:
+                    rejoin_attempts.pop(guild.id, None)  # connected and stable
                 return
 
             if voice_client:
@@ -257,6 +270,20 @@ async def ensure_all_stay_voice_channels() -> None:
 
         seen_guilds.add(channel.guild.id)
         await ensure_stay_voice_channel(vc_id)
+
+
+async def delayed_rejoin(guild_id: int, vc_id: int) -> None:
+    """Wait a moment (longer after every failed attempt), then rejoin if the bot still
+    isn't where it should be."""
+    try:
+        attempts = rejoin_attempts.get(guild_id, 0)
+        rejoin_attempts[guild_id] = attempts + 1
+        delay = min(REJOIN_DELAY * (2 ** attempts), REJOIN_MAX_DELAY)
+        print(f"VC REJOIN in {delay}s (guild {guild_id}, attempt {attempts + 1})")
+        await asyncio.sleep(delay)
+        await ensure_stay_voice_channel(vc_id)
+    finally:
+        rejoin_tasks.pop(guild_id, None)
 
 
 @tasks.loop(seconds=300)
@@ -1150,8 +1177,10 @@ async def on_voice_state_update(member, before, after):
     # /vc can send the bot elsewhere, and that is where it should be now.
     target_id = vc_override.get(member.guild.id, vc_id)
     moved_off_target = after.channel is None or after.channel.id != target_id
-    if moved_off_target:
-        await ensure_stay_voice_channel(vc_id)
+    if moved_off_target and member.guild.id not in rejoin_tasks:
+        rejoin_tasks[member.guild.id] = asyncio.create_task(
+            delayed_rejoin(member.guild.id, vc_id)
+        )
 
 
 @bot.event
@@ -1592,7 +1621,93 @@ MAX_TRACK_SECONDS = 3600
 # Optional. YouTube often blocks hosting IPs unless yt-dlp has cookies exported from
 # a browser (Netscape format) and a Deno binary to solve its JavaScript checks.
 COOKIES_FILE = os.getenv("YTDLP_COOKIES", "cookies.txt")
-DENO_PATH = os.getenv("DENO_PATH")
+
+
+def deno_works(path: str) -> bool:
+    """True if this Deno binary actually starts (a file that exists can still be broken)."""
+    try:
+        result = subprocess.run(
+            [path, "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        return result.returncode == 0
+    except Exception as exc:
+        print("DENO CHECK ERROR:", repr(exc))
+        return False
+
+
+def download_deno() -> str | None:
+    """Download the Deno binary from GitHub into ./.deno when the host doesn't have one.
+    Only Linux is handled (that's what hosting platforms run)."""
+    import platform
+    import stat
+    import urllib.request
+    import zipfile
+
+    if sys.platform != "linux":
+        return None
+
+    folder = os.path.join(os.getcwd(), ".deno")
+    binary = os.path.join(folder, "deno")
+    if os.path.isfile(binary) and deno_works(binary):
+        return binary
+
+    arch = "aarch64" if platform.machine().lower() in ("aarch64", "arm64") else "x86_64"
+    url = f"https://github.com/denoland/deno/releases/latest/download/deno-{arch}-unknown-linux-gnu.zip"
+    zip_path = os.path.join(folder, "deno.zip")
+
+    try:
+        os.makedirs(folder, exist_ok=True)
+        print(f"Deno not found, downloading it ({arch})...")
+        with urllib.request.urlopen(url, timeout=120) as response, open(zip_path, "wb") as out:
+            shutil.copyfileobj(response, out)
+        with zipfile.ZipFile(zip_path) as archive:
+            archive.extract("deno", folder)
+        os.chmod(binary, os.stat(binary).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    except Exception as exc:
+        print("DENO DOWNLOAD ERROR:", repr(exc))
+        return None
+    finally:
+        try:
+            os.remove(zip_path)
+        except OSError:
+            pass
+
+    return binary if deno_works(binary) else None
+
+
+def find_deno() -> str | None:
+    """Where a working Deno binary is. YouTube only gives out audio formats once yt-dlp
+    has run its JavaScript challenges with Deno, so without it downloads fail with
+    "Requested format is not available".
+
+    Checks DENO_PATH, then PATH, then the folders the pip "deno" package installs into.
+    If none of those has a working Deno, it is downloaded into ./.deno."""
+    candidates = [os.getenv("DENO_PATH"), shutil.which("deno")]
+    for folder in (
+        os.path.dirname(sys.executable),
+        os.path.join(sys.prefix, "bin"),
+        os.path.join(os.path.expanduser("~"), ".local", "bin"),
+        os.path.join(os.getcwd(), ".local", "bin"),
+    ):
+        candidates.append(os.path.join(folder, "deno"))
+
+    checked = set()
+    for candidate in candidates:
+        if not candidate or candidate in checked or not os.path.isfile(candidate):
+            continue
+        checked.add(candidate)
+        if deno_works(candidate):
+            return candidate
+
+    return download_deno()
+
+
+DENO_PATH = find_deno()
 
 
 def find_ffmpeg() -> str | None:
@@ -1658,6 +1773,28 @@ if yt_dlp is None:
     print("WARNING: yt-dlp is not installed, /stimme is disabled.")
 if FFMPEG_PATH is None:
     print("WARNING: ffmpeg not found (install imageio-ffmpeg), /stimme is disabled.")
+
+
+def print_voice_versions() -> None:
+    """Log the versions that decide whether voice audio works (shows up at startup)."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    found = []
+    for package in ("discord.py", "davey", "PyNaCl", "yt-dlp"):
+        try:
+            found.append(f"{package} {version(package)}")
+        except PackageNotFoundError:
+            found.append(f"{package} MISSING")
+    print("Voice libraries:", ", ".join(found), "| ffmpeg:", FFMPEG_PATH)
+
+
+print_voice_versions()
+print(
+    "yt-dlp setup:",
+    f"deno={DENO_PATH or 'NOT FOUND (YouTube downloads will fail)'}",
+    f"| cookies file={'found' if os.path.isfile(COOKIES_FILE) else 'NOT FOUND'}",
+    f"({os.path.abspath(COOKIES_FILE)})",
+)
 
 
 def is_axel(interaction: discord.Interaction) -> bool:
