@@ -5,9 +5,11 @@ import time
 import json
 import base64
 import asyncio
+import random
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections import deque
 from dataclasses import dataclass
@@ -169,6 +171,16 @@ voice_locks: dict[int, asyncio.Lock] = {}
 # the configured stay channel for that server until the bot restarts.
 vc_override: dict[int, int] = {}
 
+# Rejoining the instant the bot is disconnected races with discord.py's own reconnect
+# logic: the "left voice" event of the previous disconnect arrives while the new
+# connection is starting, discord.py takes it for a fresh forced disconnect and gives up
+# 30 seconds later, which triggers another rejoin, and so on forever. So rejoins wait a
+# few seconds first and back off when they keep failing.
+REJOIN_DELAY = 5  # seconds to wait before the first rejoin attempt
+REJOIN_MAX_DELAY = 60  # the wait doubles after every failed attempt, up to this
+rejoin_tasks: dict[int, asyncio.Task] = {}  # guild id -> rejoin that is waiting
+rejoin_attempts: dict[int, int] = {}  # guild id -> attempts since the bot was last stable
+
 
 def _lock_for(vc_id: int) -> asyncio.Lock:
     if vc_id not in voice_locks:
@@ -225,6 +237,8 @@ async def ensure_stay_voice_channel(vc_id: int) -> None:
             if voice_client and voice_client.is_connected():
                 if voice_client.channel and voice_client.channel.id != channel.id:
                     await voice_client.move_to(channel)
+                else:
+                    rejoin_attempts.pop(guild.id, None)  # connected and stable
                 return
 
             if voice_client:
@@ -257,6 +271,20 @@ async def ensure_all_stay_voice_channels() -> None:
 
         seen_guilds.add(channel.guild.id)
         await ensure_stay_voice_channel(vc_id)
+
+
+async def delayed_rejoin(guild_id: int, vc_id: int) -> None:
+    """Wait a moment (longer after every failed attempt), then rejoin if the bot still
+    isn't where it should be."""
+    try:
+        attempts = rejoin_attempts.get(guild_id, 0)
+        rejoin_attempts[guild_id] = attempts + 1
+        delay = min(REJOIN_DELAY * (2 ** attempts), REJOIN_MAX_DELAY)
+        print(f"VC REJOIN in {delay}s (guild {guild_id}, attempt {attempts + 1})")
+        await asyncio.sleep(delay)
+        await ensure_stay_voice_channel(vc_id)
+    finally:
+        rejoin_tasks.pop(guild_id, None)
 
 
 @tasks.loop(seconds=300)
@@ -1150,8 +1178,10 @@ async def on_voice_state_update(member, before, after):
     # /vc can send the bot elsewhere, and that is where it should be now.
     target_id = vc_override.get(member.guild.id, vc_id)
     moved_off_target = after.channel is None or after.channel.id != target_id
-    if moved_off_target:
-        await ensure_stay_voice_channel(vc_id)
+    if moved_off_target and member.guild.id not in rejoin_tasks:
+        rejoin_tasks[member.guild.id] = asyncio.create_task(
+            delayed_rejoin(member.guild.id, vc_id)
+        )
 
 
 @bot.event
@@ -1277,6 +1307,12 @@ async def on_message(message: discord.Message):
                 control_reply = skip_track(message.guild)
             elif action == "stop":
                 control_reply = stop_music(message.guild)
+            elif action == "autoplay_on":
+                control_reply = set_autoplay(message.guild, True)
+            elif action == "autoplay_off":
+                control_reply = set_autoplay(message.guild, False)
+            elif action == "autoplay":
+                control_reply = set_autoplay(message.guild, None)
             elif action == "queue":
                 control_reply = format_queue(message.guild)
             else:
@@ -1548,6 +1584,20 @@ MUSIC_ACTIONS: list[tuple[str, re.Pattern]] = [
         rf"^\s*{_POLITE}stop(?:\s+(?:{_EXTRA}|playing|singing|{_THE_SONG}))*{_END}",
         re.IGNORECASE,
     )),
+    # "autoplay on", "turn on autoplay", "enable autoplay"
+    ("autoplay_on", re.compile(
+        rf"^\s*{_POLITE}(?:(?:turn\s+on|enable|start)\s+autoplay|(?:turn\s+)?autoplay\s+(?:on|enabled?))"
+        rf"(?:\s+{_EXTRA})*{_END}",
+        re.IGNORECASE,
+    )),
+    # "autoplay off", "turn off autoplay", "disable autoplay"
+    ("autoplay_off", re.compile(
+        rf"^\s*{_POLITE}(?:(?:turn\s+off|disable|stop)\s+autoplay|(?:turn\s+)?autoplay\s+(?:off|disabled?))"
+        rf"(?:\s+{_EXTRA})*{_END}",
+        re.IGNORECASE,
+    )),
+    # just "autoplay": flips it
+    ("autoplay", re.compile(rf"^\s*{_POLITE}autoplay{_END}", re.IGNORECASE)),
     # "queue", "show the queue"
     ("queue", re.compile(rf"^\s*{_POLITE}(?:show\s+)?(?:the\s+)?queue{_END}", re.IGNORECASE)),
     # "now playing", "what's playing"
@@ -1589,10 +1639,103 @@ MUSIC_REFUSAL_NOTE = (
 # streams, which never end). Raise this if you want to play longer videos.
 MAX_TRACK_SECONDS = 3600
 
+# Autoplay: when the queue runs out, Lexi picks a song similar to the last one.
+AUTOPLAY_DEFAULT = False  # start with autoplay on? ("autoplay on" / "autoplay off" changes it live)
+AUTOPLAY_MIN_SECONDS = 60  # skips clips and shorts
+AUTOPLAY_MAX_SECONDS = 600  # skips mixes, compilations and long videos
+AUTOPLAY_POOL = 5  # picks at random among the first N similar songs, so it doesn't repeat itself
+AUTOPLAY_MAX_FAILURES = 3  # autoplay turns itself off after this many failed songs in a row
+
 # Optional. YouTube often blocks hosting IPs unless yt-dlp has cookies exported from
 # a browser (Netscape format) and a Deno binary to solve its JavaScript checks.
 COOKIES_FILE = os.getenv("YTDLP_COOKIES", "cookies.txt")
-DENO_PATH = os.getenv("DENO_PATH")
+
+
+def deno_works(path: str) -> bool:
+    """True if this Deno binary actually starts (a file that exists can still be broken)."""
+    try:
+        result = subprocess.run(
+            [path, "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        return result.returncode == 0
+    except Exception as exc:
+        print("DENO CHECK ERROR:", repr(exc))
+        return False
+
+
+def download_deno() -> str | None:
+    """Download the Deno binary from GitHub into ./.deno when the host doesn't have one.
+    Only Linux is handled (that's what hosting platforms run)."""
+    import platform
+    import stat
+    import urllib.request
+    import zipfile
+
+    if sys.platform != "linux":
+        return None
+
+    folder = os.path.join(os.getcwd(), ".deno")
+    binary = os.path.join(folder, "deno")
+    if os.path.isfile(binary) and deno_works(binary):
+        return binary
+
+    arch = "aarch64" if platform.machine().lower() in ("aarch64", "arm64") else "x86_64"
+    url = f"https://github.com/denoland/deno/releases/latest/download/deno-{arch}-unknown-linux-gnu.zip"
+    zip_path = os.path.join(folder, "deno.zip")
+
+    try:
+        os.makedirs(folder, exist_ok=True)
+        print(f"Deno not found, downloading it ({arch})...")
+        with urllib.request.urlopen(url, timeout=120) as response, open(zip_path, "wb") as out:
+            shutil.copyfileobj(response, out)
+        with zipfile.ZipFile(zip_path) as archive:
+            archive.extract("deno", folder)
+        os.chmod(binary, os.stat(binary).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    except Exception as exc:
+        print("DENO DOWNLOAD ERROR:", repr(exc))
+        return None
+    finally:
+        try:
+            os.remove(zip_path)
+        except OSError:
+            pass
+
+    return binary if deno_works(binary) else None
+
+
+def find_deno() -> str | None:
+    """Where a working Deno binary is. YouTube only gives out audio formats once yt-dlp
+    has run its JavaScript challenges with Deno, so without it downloads fail with
+    "Requested format is not available".
+
+    Checks DENO_PATH, then PATH, then the folders the pip "deno" package installs into.
+    If none of those has a working Deno, it is downloaded into ./.deno."""
+    candidates = [os.getenv("DENO_PATH"), shutil.which("deno")]
+    for folder in (
+        os.path.dirname(sys.executable),
+        os.path.join(sys.prefix, "bin"),
+        os.path.join(os.path.expanduser("~"), ".local", "bin"),
+        os.path.join(os.getcwd(), ".local", "bin"),
+    ):
+        candidates.append(os.path.join(folder, "deno"))
+
+    checked = set()
+    for candidate in candidates:
+        if not candidate or candidate in checked or not os.path.isfile(candidate):
+            continue
+        checked.add(candidate)
+        if deno_works(candidate):
+            return candidate
+
+    return download_deno()
+
+
+DENO_PATH = find_deno()
 
 
 def find_ffmpeg() -> str | None:
@@ -1658,6 +1801,28 @@ if yt_dlp is None:
     print("WARNING: yt-dlp is not installed, /stimme is disabled.")
 if FFMPEG_PATH is None:
     print("WARNING: ffmpeg not found (install imageio-ffmpeg), /stimme is disabled.")
+
+
+def print_voice_versions() -> None:
+    """Log the versions that decide whether voice audio works (shows up at startup)."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    found = []
+    for package in ("discord.py", "davey", "PyNaCl", "yt-dlp"):
+        try:
+            found.append(f"{package} {version(package)}")
+        except PackageNotFoundError:
+            found.append(f"{package} MISSING")
+    print("Voice libraries:", ", ".join(found), "| ffmpeg:", FFMPEG_PATH)
+
+
+print_voice_versions()
+print(
+    "yt-dlp setup:",
+    f"deno={DENO_PATH or 'NOT FOUND (YouTube downloads will fail)'}",
+    f"| cookies file={'found' if os.path.isfile(COOKIES_FILE) else 'NOT FOUND'}",
+    f"({os.path.abspath(COOKIES_FILE)})",
+)
 
 
 def is_axel(interaction: discord.Interaction) -> bool:
@@ -1791,6 +1956,83 @@ def find_popular_youtube(query: str) -> tuple[str, str | None]:
     raise RuntimeError("yt-dlp search returned no link")
 
 
+YOUTUBE_ID_RE = re.compile(r"(?:v=|youtu\.be/|/shorts/|/embed/|/live/)([A-Za-z0-9_-]{11})")
+_TITLE_NOISE_RE = re.compile(
+    r"\b(?:official|video|music|lyrics?|audio|visuali[sz]er|hd|hq|4k|remastered|ft|feat|featuring)\b"
+)
+
+
+def youtube_video_id(link: str | None) -> str | None:
+    match = YOUTUBE_ID_RE.search(link or "")
+    return match.group(1) if match else None
+
+
+def song_key(title: str | None) -> str:
+    """A title boiled down so "Artist - Song (Official Video)" and "Artist - Song (Lyrics)"
+    come out the same. Used to avoid autoplaying a song that already played."""
+    text = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", (title or "").lower())
+    text = _TITLE_NOISE_RE.sub(" ", text)
+    return re.sub(r"[^a-z0-9]+", "", text)
+
+
+def find_recommendation(
+    seed_id: str | None,
+    seed_title: str | None,
+    skip_ids: set[str],
+    skip_keys: set[str],
+) -> tuple[str, str | None, str] | None:
+    """Blocking (run it in a thread): a song similar to the one that just played, as
+    (link, title, video id), or None.
+
+    Uses YouTube's "Mix" (radio) for the song, which is built from what people listen to
+    alongside it. If the mix can't be read it falls back to a search. Songs that already
+    played (skip_ids / skip_keys), live streams and very short or very long videos are skipped."""
+    opts = ytdlp_base_options()
+    opts.update({"extract_flat": "in_playlist", "skip_download": True, "playlistend": 30})
+
+    def entries_for(url: str) -> list[dict]:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except Exception as e:
+            print("AUTOPLAY LOOKUP ERROR:", repr(e))
+            return []
+        return [e for e in ((info or {}).get("entries") or []) if e]
+
+    source = "mix"
+    candidates: list[dict] = []
+    if seed_id:
+        candidates = entries_for(f"https://www.youtube.com/watch?v={seed_id}&list=RD{seed_id}")
+    if not candidates and seed_title:
+        source = "search"
+        candidates = entries_for(f"ytsearch15:songs like {seed_title}")
+
+    eligible: list[tuple[str, str | None]] = []
+    for entry in candidates:
+        video_id = entry.get("id")
+        title = entry.get("title") if isinstance(entry.get("title"), str) else None
+        duration = entry.get("duration") or 0
+
+        if not video_id or video_id in skip_ids:
+            continue
+        if title in ("[Private video]", "[Deleted video]"):
+            continue
+        if title and song_key(title) in skip_keys:
+            continue
+        if entry.get("is_live") or entry.get("live_status") in ("is_live", "is_upcoming"):
+            continue
+        if duration and not (AUTOPLAY_MIN_SECONDS <= duration <= AUTOPLAY_MAX_SECONDS):
+            continue
+        eligible.append((video_id, title))
+
+    if not eligible:
+        return None
+
+    video_id, title = random.choice(eligible[:AUTOPLAY_POOL])
+    print(f"AUTOPLAY ({source}): picked {title!r} ({len(eligible)} candidates)")
+    return f"https://www.youtube.com/watch?v={video_id}", title, video_id
+
+
 def fetch_youtube_title(link: str) -> str | None:
     """Blocking (run it in a thread): the title of one video, without downloading it
     or choosing a format. Returns None if it can't be looked up. Only used so the
@@ -1858,6 +2100,7 @@ def download_youtube_audio(link: str) -> dict:
             "path": os.path.join(folder, biggest),
             "folder": folder,
             "is_opus": "opus" in str(acodec).lower(),
+            "id": info.get("id"),
         }
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)
@@ -1920,6 +2163,8 @@ VOICE_RECONNECT_WAIT = 20  # seconds to wait for the bot to get back into voice 
 class QueueItem:
     link: str
     title: str | None = None  # filled in once known (search result, lookup or download)
+    video_id: str | None = None  # YouTube id, used to ask YouTube for similar songs
+    autoplay: bool = False  # True when autoplay picked this song
 
 
 class MusicState:
@@ -1933,9 +2178,24 @@ class MusicState:
         self.channel: discord.abc.Messageable | None = None
         # Set by skip / stop so the player doesn't treat the early end as a failure.
         self.interrupted = False
+        # Autoplay: keeps going with similar songs once the queue runs out.
+        self.autoplay = AUTOPLAY_DEFAULT
+        self.stopped = False  # "stop" was said: no autoplay until a new song is added
+        self.last_item: QueueItem | None = None  # the song autoplay takes its recommendations from
+        self.history_ids: deque[str] = deque(maxlen=50)  # recently played, so nothing repeats
+        self.history_keys: deque[str] = deque(maxlen=50)
+        self.autoplay_failures = 0
 
     def is_busy(self) -> bool:
         return self.current is not None or bool(self.queue)
+
+    def note_played(self, item: QueueItem) -> None:
+        """Remember a song that is about to play (for autoplay and to avoid repeats)."""
+        self.last_item = item
+        if item.video_id:
+            self.history_ids.append(item.video_id)
+        if item.title:
+            self.history_keys.append(song_key(item.title))
 
     async def say(self, text: str) -> None:
         if self.channel is None:
@@ -1991,6 +2251,8 @@ async def play_item(guild: discord.Guild, state: MusicState, item: QueueItem) ->
 
     track = await asyncio.to_thread(download_youtube_audio, item.link)
     item.title = track["title"]
+    item.video_id = track.get("id") or item.video_id
+    state.note_played(item)
     folder = track["folder"]
 
     # The song may have been skipped while it was still downloading.
@@ -2085,16 +2347,53 @@ async def play_item(guild: discord.Guild, state: MusicState, item: QueueItem) ->
             f"ffmpeg stopped right away: {result['tail'] or 'no error output'}"
         )
 
-    await state.say(f"playing: {item.title}")
+    await state.say(f"autoplay: {item.title}" if item.autoplay else f"playing: {item.title}")
 
     # Wait until the song ends, is skipped, or the connection drops.
     await done.wait()
 
 
-async def music_loop(guild: discord.Guild, state: MusicState) -> None:
-    """Plays the queue one song after another until it is empty."""
+async def add_autoplay_track(state: MusicState) -> bool:
+    """Queue a song similar to the last one that played. True if the queue now has a song."""
+    if not state.autoplay or state.stopped or state.last_item is None:
+        return False
+
+    seed = state.last_item
     try:
-        while state.queue:
+        found = await asyncio.to_thread(
+            find_recommendation,
+            seed.video_id or youtube_video_id(seed.link),
+            seed.title,
+            set(state.history_ids),
+            set(state.history_keys),
+        )
+    except Exception as e:
+        print("AUTOPLAY ERROR:", repr(e))
+        found = None
+
+    # Songs may have been added, or autoplay stopped, while the lookup was running.
+    if state.queue:
+        return True
+    if not state.autoplay or state.stopped:
+        return False
+    if found is None:
+        await state.say("couldn't find anything similar to keep going.")
+        return False
+
+    link, title, video_id = found
+    state.queue.append(QueueItem(link, title, video_id=video_id, autoplay=True))
+    return True
+
+
+async def music_loop(guild: discord.Guild, state: MusicState) -> None:
+    """Plays the queue one song after another. When the queue runs dry and autoplay is
+    on, a song similar to the last one is added and the music keeps going."""
+    try:
+        while True:
+            if not state.queue:
+                if not await add_autoplay_track(state) or not state.queue:
+                    break
+
             item = state.queue.popleft()
             state.current = item
             state.interrupted = False
@@ -2107,9 +2406,21 @@ async def music_loop(guild: discord.Guild, state: MusicState) -> None:
                     break
 
                 await play_item(guild, state, item)
+                if item.autoplay:
+                    state.autoplay_failures = 0
             except Exception as e:
                 print("MUSIC ERROR:", repr(e))
-                await state.say(friendly_youtube_error(e))
+                if item.autoplay:
+                    # Don't pick the same broken song again, and don't spam the chat.
+                    if item.video_id:
+                        state.history_ids.append(item.video_id)
+                    state.autoplay_failures += 1
+                    if state.autoplay_failures >= AUTOPLAY_MAX_FAILURES:
+                        state.autoplay = False
+                        await state.say("autoplay keeps failing, i turned it off.")
+                        break
+                else:
+                    await state.say(friendly_youtube_error(e))
             finally:
                 state.current = None
     finally:
@@ -2139,6 +2450,7 @@ async def enqueue_track(
     state = music_state(guild.id)
     if text_channel is not None:
         state.channel = text_channel
+    state.stopped = False  # a new song cancels an earlier "stop", autoplay may continue after it
 
     if len(state.queue) >= MAX_QUEUE:
         raise QueueFull
@@ -2156,7 +2468,7 @@ async def enqueue_track(
         raise QueueFull
 
     waits = state.is_busy()
-    item = QueueItem(link, title)
+    item = QueueItem(link, title, video_id=youtube_video_id(link))
     state.queue.append(item)
     start_music_loop(guild, state)
     return item, waits
@@ -2216,6 +2528,7 @@ def stop_music(guild: discord.Guild) -> str:
         return "nothing to stop."
 
     state.queue.clear()
+    state.stopped = True  # "stop" means stop: no autoplay either
     state.interrupted = True
     voice_client = get_voice_client(guild)
     if voice_client is not None and (voice_client.is_playing() or voice_client.is_paused()):
@@ -2254,6 +2567,25 @@ def format_now_playing(guild: discord.Guild) -> str:
     voice_client = get_voice_client(guild)
     label = "paused" if voice_client is not None and voice_client.is_paused() else "now playing"
     return f"{label}: {track_label(state.current)}"
+
+
+def set_autoplay(guild: discord.Guild, enabled: bool | None) -> str:
+    """Turn autoplay on or off. None flips it."""
+    state = music_state(guild.id)
+    state.autoplay = (not state.autoplay) if enabled is None else enabled
+    state.autoplay_failures = 0
+
+    if state.autoplay:
+        # Already played something and gone quiet? Carry on right away.
+        if (
+            not state.is_busy()
+            and state.last_item is not None
+            and not state.stopped
+            and get_voice_client(guild) is not None
+        ):
+            start_music_loop(guild, state)
+        return "ok autoplay is on."
+    return "ok autoplay is off."
 
 
 # ─── SLASH COMMANDS ──────────────────────────────────────
