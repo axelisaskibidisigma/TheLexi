@@ -753,6 +753,10 @@ async def chat_reply(
     for attempt in range(4):
         try:
             data = await chat_generate(payload)
+            print("NVIDIA RAW RESPONSE:")
+            print(json.dumps(data, indent=2)[:5000])
+            print("EXTRACTED TEXT:", repr(extract_reply_text(data)))
+
             break
         except ChatError as e:
             last_error = e
