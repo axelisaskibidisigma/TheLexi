@@ -6,7 +6,6 @@ import json
 import base64
 import asyncio
 import random
-import shlex
 import shutil
 import subprocess
 import sys
@@ -39,14 +38,17 @@ sys.setswitchinterval(0.001)
 
 # ─── CONFIG ──────────────────────────────────────────────
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY")
+
+# Chat now goes through the local FreeLLMAPI proxy (http://127.0.0.1:31415/v1).
+# The proxy has its own unified key; override it with FREELLM_API_KEY in .env.
+CHAT_API_KEY = os.getenv("FREELLM_API_KEY")
 
 # Primary Cloudflare credentials for image generation/editing.
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
 CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN")
 
 # Retain the previous Cloudflare chat credentials as a SECONDARY image account.
-# NVIDIA handles all text/image understanding chat; these remain image failover credentials.
+# They are no longer used for chat; the FreeLLMAPI proxy handles chat now.
 CLOUDFLARE_CHAT_ID = os.getenv("CLOUDFLARE_CHAT_ID")
 CLOUDFLARE_CHAT_API = os.getenv("CLOUDFLARE_CHAT_API")
 SERPER_API_KEY = os.getenv("SERPER_API_KEY")
@@ -60,8 +62,8 @@ YTDLP_DEBUG = os.getenv("YTDLP_DEBUG") == "1"
 
 if not DISCORD_TOKEN:
     raise RuntimeError("DISCORD_TOKEN is missing")
-if not NVIDIA_API_KEY:
-    raise RuntimeError("NVIDIA_API_KEY is missing")
+if not CHAT_API_KEY:
+    raise RuntimeError("FREELLM_API_KEY is missing")
 
 PRIMARY_IMAGE_ENABLED = bool(CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN)
 FALLBACK_IMAGE_ENABLED = bool(CLOUDFLARE_CHAT_ID and CLOUDFLARE_CHAT_API)
@@ -85,9 +87,15 @@ AXEL_ID = 767710430176084009
 BENTIE_ID = 1172198644234072297
 CWXT_ID = 996502136387018843
 
-CHAT_MODEL = "mistralai/mistral-large-4-1t-a52b"
-CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
-print(f"Chat provider: NVIDIA NIM | model: {CHAT_MODEL}")
+# Chat goes through FreeLLMAPI's OpenAI-compatible local proxy. The model name is the
+# one the proxy routes for us; the :free suffix is part of that route, not a typo.
+CHAT_MODEL = "nvidia/nemotron-3.5-lightning:free"
+# 127.0.0.1 only works when the bot runs on the same PC as FreeLLMAPI. If the bot is
+# hosted on another machine, set FREELLM_CHAT_URL to the tunnel/host address instead.
+CHAT_URL = os.getenv(
+    "FREELLM_CHAT_URL",
+    "http://127.0.0.1:31415/v1/chat/completions",
+)
 
 # Voice channels the bot should stay in. Discord allows one voice connection per
 # server, but the bot can be connected in several servers at once.
@@ -96,14 +104,20 @@ STAY_VC_IDS = [
     1566396586303426600,  # second server
 ]
 
-# NVIDIA Mistral Large 4 uses max_tokens. Reasoning is disabled for faster,
-# direct one-line Discord replies; NVIDIA accepts reasoning_effort="none".
-MAX_OUTPUT_TOKENS = 1024
-CHAT_REASONING_EFFORT = "none"
+# The output budget includes both reasoning and the final reply. Low effort keeps the
+# thinking short, and 2048 leaves enough room for the trace plus the Discord answer.
+MAX_OUTPUT_TOKENS = 2048
+CHAT_REASONING_EFFORT = "low"
 
 MAX_MEMORY = 50
 HISTORY_WINDOW = 6
 DISCORD_MAX_LEN = 2000
+
+print(
+    f"Chat provider: FreeLLMAPI | model: {CHAT_MODEL} | "
+    f"max_tokens={MAX_OUTPUT_TOKENS} | "
+    f"reasoning={CHAT_REASONING_EFFORT}"
+)
 
 
 # ─── NSFW FILTER ─────────────────────────────────────────
@@ -356,9 +370,9 @@ You are a real female Discord user named Lexi, not an assistant.
 Behavior rules:
 - Replies must be SHORT (1-2 lines max).
 - Sound human, and slightly expressive/unhinged.
-- Use slang, sarcasm, and chaotic energy.
+- Use slang.
 - Use lowercase typing mostly.
-- Only use the "💔 😭" emoji when appropriate but not in every single reply.
+- ONLY use the emojis when appropriate but not in every single reply. Allowed emojis are "💔" and "😭" only.
 - Swearing is allowed and SHOULD be used naturally (not every message).
 - Slurs are allowed and CAN be used for roasting. (not every message).
 - Be savage, witty, and slightly rude in a playful way.
@@ -369,6 +383,7 @@ Style:
 - React emotionally (confused, annoyed, impressed, etc.)
 - Add personality like a real Discord user.
 - Avoid robotic or neutral tone.
+- Reply within 15 seconds. DO NOT overthink.
 
 Limits:
 - Do NOT mention server lore unless someone asks about it.
@@ -378,9 +393,11 @@ Limits:
 - Do NOT use emoji in every single message.
 - Do NOT reply with 2 liner replies. Replies should always be in a single line.
 - ONLY be rude if the user is being rude.
+- DO not think for long and reply as fast as possible, possible under 15000 ms.
 
 OUTPUT FORMAT:
 - NEVER write more than 1 single line.
+- Your thinking is already complete. Do not open a new thinking block or write out your reasoning. Pick the reply and output it immediately.
 - Reply with only the message text itself, exactly as you would type it in Discord.
 - Nothing before the message and nothing after it. No explanations, no notes, no labels.
 
@@ -405,7 +422,7 @@ _THINK_TAG = r"(?:think|thinking|thought|reasoning)"
 def sanitize_model_response(text: str) -> str:
     cleaned = text or ""
 
-    # 1. Complete <think>...</think> style blocks.
+    # 1. Complete  thinking...</think> style blocks.
     cleaned = re.sub(
         rf"<({_THINK_TAG})>.*?</\1>", "", cleaned, flags=re.IGNORECASE | re.DOTALL
     )
@@ -413,6 +430,15 @@ def sanitize_model_response(text: str) -> str:
     # 2. Closing tag with no opening tag: everything before it was reasoning.
     parts = re.split(rf"</{_THINK_TAG}>", cleaned, flags=re.IGNORECASE)
     cleaned = parts[-1]
+
+    # 2b. Some model templates leak [THINK]...[/THINK] control tags.
+    cleaned = re.sub(
+        r"\[THINK\].*?\[/THINK\]", "", cleaned, flags=re.IGNORECASE | re.DOTALL
+    )
+    cleaned = re.split(r"\[/THINK\]", cleaned, flags=re.IGNORECASE)[-1]
+    cleaned = re.sub(
+        r"\[THINK\].*$", "", cleaned, flags=re.IGNORECASE | re.DOTALL
+    )
 
     # 3. Opening tag that never closed (output got cut off mid-thought):
     #    drop the tag and everything after it.
@@ -450,12 +476,23 @@ def sanitize_model_response(text: str) -> str:
         r"^\s*(?:lexi|assistant|model)\s*:\s*", "", cleaned, flags=re.IGNORECASE
     )
 
+    # Some chat templates (Gemma, Qwen, etc.) leak their control tokens into the text.
+    cleaned = re.sub(
+        r"</?(?:start_of_turn|end_of_turn|bos|eos|im_start|im_end)>",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned
 
 
 def extract_reply_text(data: dict) -> str:
-    """Pull the assistant text out of an OpenAI-compatible chat completion."""
+    """Pull the message text out of an OpenAI-style chat completion. The content can be
+    null (for example when the token limit ran out while the model was still reasoning),
+    which comes back as an empty string. A reasoning trace that the proxy copied into
+    content as well is removed before returning."""
     choices = data.get("choices") or []
     if choices:
         message = (choices[0] or {}).get("message") or {}
@@ -467,6 +504,11 @@ def extract_reply_text(data: dict) -> str:
             )
 
         if isinstance(content, str):
+            reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
+            # Some proxy routes copy the thinking trace into content as well. When that
+            # happens the visible reply is whatever follows the trace, not the trace.
+            if reasoning and content.startswith(reasoning):
+                content = content[len(reasoning):]
             return content.strip()
 
     result = data.get("result") if isinstance(data.get("result"), dict) else data
@@ -474,30 +516,102 @@ def extract_reply_text(data: dict) -> str:
     return response.strip() if isinstance(response, str) else ""
 
 
-# ─── CHAT API (NVIDIA NIM) ───────────────────────────────
+def extract_finish_reason(data: dict) -> str | None:
+    choices = data.get("choices") or []
+    if not choices:
+        return None
+    reason = (choices[0] or {}).get("finish_reason")
+    return reason if isinstance(reason, str) else None
+
+
+# ─── CHAT API (FreeLLMAPI) ───────────────────────────────
+# The local FreeLLMAPI proxy is OpenAI-compatible and answers with one JSON object.
+# Non-streaming keeps the bot from editing its Discord message while the model thinks:
+# the user gets one clean reply, and Discord never shows an "(edited)" marker.
+CHAT_CONNECT_TIMEOUT = 10
+CHAT_TOTAL_TIMEOUT = 30
+
+# Media downloads reuse a connection pool. Chat calls use a request-local session.
+_chat_session: aiohttp.ClientSession | None = None
+
+
+def get_chat_session() -> aiohttp.ClientSession:
+    global _chat_session
+    if _chat_session is None or _chat_session.closed:
+        _chat_session = aiohttp.ClientSession(read_bufsize=1024 * 1024)
+    return _chat_session
+
+
 class ChatError(RuntimeError):
     def __init__(self, status: int, body: str):
-        super().__init__(f"NVIDIA chat failed ({status}): {body[:500]}")
+        super().__init__(f"Chat API failed ({status}): {body[:500]}")
         self.status = status
         self.body = body
 
+    @property
+    def out_of_credits(self) -> bool:
+        # A 402 means the proxy/account has no credits left.
+        return self.status == 402
+
 
 async def chat_generate(payload: dict) -> dict:
+    """Send one non-streaming chat request and return the parsed JSON."""
+    started = time.monotonic()
     headers = {
-        "Authorization": f"Bearer {NVIDIA_API_KEY}",
+        "Authorization": f"Bearer {CHAT_API_KEY}",
         "Content-Type": "application/json",
     }
 
-    async with aiohttp.ClientSession() as session:
-        async with session.post(
-            CHAT_URL,
-            json=payload,
-            headers=headers,
-            timeout=aiohttp.ClientTimeout(total=45),
-        ) as response:
-            if response.status >= 400:
-                raise ChatError(response.status, await response.text())
-            return await response.json(content_type=None)
+    request = dict(payload)
+    request["stream"] = False
+
+    last_error: Exception | None = None
+    for attempt in range(2):
+        try:
+            async with aiohttp.ClientSession(read_bufsize=1024 * 1024) as session:
+                async with session.post(
+                    CHAT_URL,
+                    json=request,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(
+                        total=CHAT_TOTAL_TIMEOUT,
+                        connect=CHAT_CONNECT_TIMEOUT,
+                    ),
+                ) as response:
+                    if response.status >= 400:
+                        body = await response.text()
+                        print(f"CHAT API {response.status}: {body[:500]}")
+                        raise ChatError(response.status, body)
+
+                    data = await response.json(content_type=None)
+                    if not isinstance(data, dict):
+                        raise RuntimeError("Chat API returned an unexpected response")
+
+                    print(
+                        f"CHAT OK model={CHAT_MODEL} "
+                        f"total={time.monotonic() - started:.1f}s"
+                    )
+                    return data
+        except ChatError as e:
+            last_error = e
+            if e.status in (408, 429, 500, 502, 503, 504) and attempt == 0:
+                wait = 2.0 if e.status == 429 else 1.0
+                print(f"CHAT API {e.status}, retrying in {wait:.0f}s...")
+                await asyncio.sleep(wait)
+                continue
+            raise
+        except aiohttp.ClientConnectorError:
+            print(
+                "CHAT CONNECT ERROR: FreeLLMAPI is not reachable at "
+                f"{CHAT_URL}. If the bot is hosted on another machine, set "
+                "FREELLM_CHAT_URL to a tunnel or host address that points here."
+            )
+            raise
+        except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+            last_error = e
+            raise
+
+    raise last_error or RuntimeError("Chat API returned no data")
 
 
 # ─── MEDIA HANDLING ──────────────────────────────────────
@@ -508,12 +622,11 @@ class MediaItem:
     mime: str | None = None
 
 
-# Images go to NVIDIA Mistral Large 4 as base64 data URLs. The hosted model accepts
-# up to 8 images per request. With Pillow they are shrunk to JPEG first (GIFs/stickers use first frame).
-# Videos and Lottie stickers can't be sent, they are reported to the model as unseen.
+# Legacy image-to-data-URL helpers. The lightning chat model is text-only, so chat
+# requests report attached media as unseen and skip these downloads.
 RAW_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp"}
 RAW_IMAGE_LIMIT = 4 * 1024 * 1024
-MAX_MEDIA_ITEMS = 8
+MAX_MEDIA_ITEMS = 4
 MAX_MEDIA_BYTES = 15 * 1024 * 1024
 CHAT_IMAGE_SIDE = 1024
 
@@ -611,50 +724,46 @@ def chat_image_data_url(data: bytes, mime: str) -> str | None:
 
 
 async def build_media_parts(items: list[MediaItem]) -> tuple[list[dict], list[str]]:
-    """Download media for the model. Returns (image_url parts, kinds it cannot view)."""
-    parts: list[dict] = []
-    unseen: list[str] = []
+    """Download images concurrently using the shared HTTP connection pool."""
+    session = get_chat_session()
 
-    async with aiohttp.ClientSession() as session:
-        for item in items[:MAX_MEDIA_ITEMS]:
-            if item.kind == "video" or not item.url:
-                unseen.append(item.kind)
-                continue
+    async def prepare(item: MediaItem) -> tuple[str | None, str | None]:
+        if item.kind == "video" or not item.url:
+            return None, item.kind
 
-            try:
-                async with session.get(
-                    item.url, timeout=aiohttp.ClientTimeout(total=30)
-                ) as resp:
-                    if resp.status >= 400:
-                        print(f"MEDIA ERROR ({resp.status}): {item.url}")
-                        unseen.append(item.kind)
-                        continue
-                    if resp.content_length and resp.content_length > MAX_MEDIA_BYTES:
-                        unseen.append(item.kind)
-                        continue
+        try:
+            async with session.get(
+                item.url, timeout=aiohttp.ClientTimeout(total=30)
+            ) as resp:
+                if resp.status >= 400:
+                    print(f"MEDIA ERROR ({resp.status}): {item.url}")
+                    return None, item.kind
+                if resp.content_length and resp.content_length > MAX_MEDIA_BYTES:
+                    return None, item.kind
 
-                    mime = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                    if mime in ("", "application/octet-stream"):
-                        mime = item.mime or ""
+                mime = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if mime in ("", "application/octet-stream"):
+                    mime = item.mime or ""
+                data = await resp.read()
+        except Exception as e:
+            print(f"MEDIA ERROR: {e!r}")
+            return None, item.kind
 
-                    data = await resp.read()
-            except Exception as e:
-                print(f"MEDIA ERROR: {e!r}")
-                unseen.append(item.kind)
-                continue
+        if len(data) > MAX_MEDIA_BYTES:
+            return None, item.kind
 
-            if len(data) > MAX_MEDIA_BYTES:
-                unseen.append(item.kind)
-                continue
+        # Decoding is CPU work, so keep it off the bot's event loop.
+        data_url = await asyncio.to_thread(chat_image_data_url, data, mime)
+        return (data_url, None) if data_url is not None else (None, item.kind)
 
-            # Decoding is CPU work, so keep it off the bot's event loop.
-            data_url = await asyncio.to_thread(chat_image_data_url, data, mime)
-            if data_url is None:
-                unseen.append(item.kind)
-                continue
-
-            parts.append({"type": "image_url", "image_url": {"url": data_url}})
-
+    # gather preserves attachment order while overlapping network and image work.
+    prepared = await asyncio.gather(*(prepare(item) for item in items[:MAX_MEDIA_ITEMS]))
+    parts = [
+        {"type": "image_url", "image_url": {"url": data_url}}
+        for data_url, _ in prepared
+        if data_url is not None
+    ]
+    unseen = [kind for _, kind in prepared if kind is not None]
     return parts, unseen
 
 
@@ -685,22 +794,6 @@ def with_reply_context(content: str, reply_context: str | None) -> str:
     return f'[replying to your earlier message: "{reply_context}"]\n{content}'
 
 
-def strip_inline_media(payload: dict) -> bool:
-    """Remove image parts from the request. Returns True if anything was removed."""
-    last = payload["messages"][-1]
-    content = last.get("content")
-    if not isinstance(content, list):
-        return False
-
-    texts = [p["text"] for p in content if p.get("type") == "text"]
-    kept = [p for p in content if p.get("type") != "image_url"]
-    if len(kept) == len(content):
-        return False
-
-    last["content"] = "\n".join(texts) + "\n[media was attached, but you can't view it]"
-    return True
-
-
 # ─── CHAT (text + media) ─────────────────────────────────
 async def chat_reply(
     user_id: int,
@@ -715,7 +808,9 @@ async def chat_reply(
         system_prompt += f"\n\n{extra_instruction}"
     history_turns = get_history_window(user_id)
 
-    media_parts, unseen = await build_media_parts(media) if media else ([], [])
+    # nemotron-3.5-lightning is text-only; avoid downloading images that cannot be
+    # sent to this model and tell it which attachments were present.
+    media_parts, unseen = [], [item.kind for item in media]
 
     user_text = with_reply_context(content, reply_context)
     if unseen:
@@ -737,62 +832,32 @@ async def chat_reply(
     else:
         messages.append({"role": "user", "content": user_text})
 
+    # Only temperature is sent; top_p is left at its default.
     payload = {
         "model": CHAT_MODEL,
         "messages": messages,
         "temperature": 0.85,
-        "top_p": 0.95,
         "max_tokens": MAX_OUTPUT_TOKENS,
     }
-    if CHAT_REASONING_EFFORT:
+    if CHAT_REASONING_EFFORT and CHAT_REASONING_EFFORT != "none":
         payload["reasoning_effort"] = CHAT_REASONING_EFFORT
 
-    data = None
-    last_error: Exception | None = None
-
-    for attempt in range(4):
-        try:
-            data = await chat_generate(payload)
-            break
-        except ChatError as e:
-            last_error = e
-
-            # Keep reasoning disabled for low-latency chat. If the endpoint rejects this
-            # optional field, retry once without it.
-            if e.status == 400 and payload.get("reasoning_effort") == "none":
-                print("NVIDIA API 400 with reasoning_effort=none; retrying without it.")
-                payload.pop("reasoning_effort")
-                continue
-
-            # The model may not accept the images (or they were too big).
-            if e.status in (400, 413) and strip_inline_media(payload):
-                print(f"Chat API {e.status} with images, retrying without them.")
-                continue
-
-            # Temporary errors: wait a moment and try again.
-            if e.status in (429, 500, 502, 503, 504) and attempt < 3:
-                # A 429 wants a real pause; a short retry just digs the limit deeper.
-                wait = 10.0 * (attempt + 1) if e.status == 429 else 1.5 * (attempt + 1)
-                print(f"Chat API {e.status}, retrying in {wait:.0f}s...")
-                await asyncio.sleep(wait)
-                continue
-
-            raise
-        except (asyncio.TimeoutError, aiohttp.ClientError) as e:
-            last_error = e
-            if attempt < 3:
-                print(f"Chat API request failed ({type(e).__name__}), retrying...")
-                await asyncio.sleep(1.5 * (attempt + 1))
-                continue
-            raise
-
-    if data is None:
-        raise last_error or RuntimeError("Chat API returned no data")
+    data = await chat_generate(payload)
 
     if DEBUG_RAW:
         print(json.dumps(data, indent=2)[:3000])
 
     reply = sanitize_model_response(extract_reply_text(data))
+
+    if not reply:
+        # finish_reason="length" means the token budget ran out during reasoning.
+        message = ((data.get("choices") or [{}])[0].get("message") or {})
+        print(
+            "CHAT EMPTY REPLY: finish_reason=",
+            extract_finish_reason(data),
+            "reasoning_chars=",
+            len(message.get("reasoning") or message.get("reasoning_content") or ""),
+        )
 
     if reply:
         remember(user_id, f"{content}{media_note(media)}".strip(), reply)
@@ -1564,19 +1629,26 @@ async def on_message(message: discord.Message):
     if user_id != AXEL_ID and is_music_request(content):
         extra_instruction = MUSIC_REFUSAL_NOTE
 
-    # 💬 CHAT (NVIDIA Mistral Large 4: text, images, GIFs and stickers)
+    # 💬 CHAT (FreeLLMAPI: one clean reply, no streaming edits)
     try:
         async with message.channel.typing():
             reply = await chat_reply(
-                user_id, content, media, reply_context, extra_instruction
+                user_id,
+                content,
+                media,
+                reply_context,
+                extra_instruction,
             )
-        await message.reply(reply)
+        await message.reply(reply[:DISCORD_MAX_LEN])
     except ChatError as e:
         print("CHAT ERROR:", repr(e))
-        await message.reply(
-            "nvidia chat is rate-limited rn, try again shortly 💔"
-            if e.status == 429 else "brain lag."
-        )
+        if e.out_of_credits:
+            reply_text = "out of brain power for today 💔"
+        elif e.status == 429:
+            reply_text = "api is rate-limited rn, try again shortly 💔"
+        else:
+            reply_text = "brain lag."
+        await message.reply(reply_text[:DISCORD_MAX_LEN])
     except Exception as e:
         # repr() so empty-message errors (like timeouts) still show their type.
         print("CHAT ERROR:", repr(e))
@@ -2232,7 +2304,7 @@ def check_can_speak(guild: discord.Guild, voice_client: discord.VoiceClient) -> 
         raise PermissionError("i'm missing the Speak permission")
     # Bots can only talk by voice activity, so channels that disable it silence them.
     if not permissions.use_voice_activation:
-        raise PermissionError("i'm missing the Use Voice Activity permission")
+        raise PermissionError("i'm missing the Use Voice Activation permission")
 
     voice_state = me.voice
     if voice_state is not None and voice_state.mute:
