@@ -39,16 +39,16 @@ sys.setswitchinterval(0.001)
 # ─── CONFIG ──────────────────────────────────────────────
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
-# Chat now goes through the local FreeLLMAPI proxy (http://127.0.0.1:31415/v1).
-# The proxy has its own unified key; override it with FREELLM_API_KEY in .env.
-CHAT_API_KEY = os.getenv("FREELLM_API_KEY")
+# Chat goes directly to Kilo Gateway, the hosted upstream FreeLLMAPI was routing to.
+# Anonymous requests work (200/hour per IP); set KILO_API_KEY only if you have a key.
+CHAT_API_KEY = os.getenv("KILO_API_KEY", "")
 
 # Primary Cloudflare credentials for image generation/editing.
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
 CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN")
 
 # Retain the previous Cloudflare chat credentials as a SECONDARY image account.
-# They are no longer used for chat; the FreeLLMAPI proxy handles chat now.
+# They are no longer used for chat; Kilo Gateway handles chat now.
 CLOUDFLARE_CHAT_ID = os.getenv("CLOUDFLARE_CHAT_ID")
 CLOUDFLARE_CHAT_API = os.getenv("CLOUDFLARE_CHAT_API")
 SERPER_API_KEY = os.getenv("SERPER_API_KEY")
@@ -62,8 +62,6 @@ YTDLP_DEBUG = os.getenv("YTDLP_DEBUG") == "1"
 
 if not DISCORD_TOKEN:
     raise RuntimeError("DISCORD_TOKEN is missing")
-if not CHAT_API_KEY:
-    raise RuntimeError("FREELLM_API_KEY is missing")
 
 PRIMARY_IMAGE_ENABLED = bool(CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN)
 FALLBACK_IMAGE_ENABLED = bool(CLOUDFLARE_CHAT_ID and CLOUDFLARE_CHAT_API)
@@ -87,14 +85,12 @@ AXEL_ID = 767710430176084009
 BENTIE_ID = 1172198644234072297
 CWXT_ID = 996502136387018843
 
-# Chat goes through FreeLLMAPI's OpenAI-compatible local proxy. The model name is the
-# one the proxy routes for us; the :free suffix is part of that route, not a typo.
-CHAT_MODEL = "nvidia/nemotron-3.5-lightning:free"
-# 127.0.0.1 only works when the bot runs on the same PC as FreeLLMAPI. If the bot is
-# hosted on another machine, set FREELLM_CHAT_URL to the tunnel/host address instead.
+# Kilo Gateway serves the same free Nemotron model FreeLLMAPI routed to, but from
+# the cloud. The :free suffix is part of the model id, not a typo.
+CHAT_MODEL = os.getenv("CHAT_MODEL", "nvidia/nemotron-3.5-lightning:free")
 CHAT_URL = os.getenv(
-    "FREELLM_CHAT_URL",
-    "http://127.0.0.1:31415/v1/chat/completions",
+    "CHAT_URL",
+    "https://api.kilo.ai/api/gateway/v1/chat/completions",
 )
 
 # Voice channels the bot should stay in. Discord allows one voice connection per
@@ -114,7 +110,7 @@ HISTORY_WINDOW = 6
 DISCORD_MAX_LEN = 2000
 
 print(
-    f"Chat provider: FreeLLMAPI | model: {CHAT_MODEL} | "
+    f"Chat provider: Kilo Gateway | model: {CHAT_MODEL} | "
     f"max_tokens={MAX_OUTPUT_TOKENS} | "
     f"reasoning={CHAT_REASONING_EFFORT}"
 )
@@ -524,8 +520,8 @@ def extract_finish_reason(data: dict) -> str | None:
     return reason if isinstance(reason, str) else None
 
 
-# ─── CHAT API (FreeLLMAPI) ───────────────────────────────
-# The local FreeLLMAPI proxy is OpenAI-compatible and answers with one JSON object.
+# ─── CHAT API (Kilo Gateway) ─────────────────────────────
+# Kilo's hosted gateway is OpenAI-compatible and answers with one JSON object.
 # Non-streaming keeps the bot from editing its Discord message while the model thinks:
 # the user gets one clean reply, and Discord never shows an "(edited)" marker.
 CHAT_CONNECT_TIMEOUT = 10
@@ -557,10 +553,9 @@ class ChatError(RuntimeError):
 async def chat_generate(payload: dict) -> dict:
     """Send one non-streaming chat request and return the parsed JSON."""
     started = time.monotonic()
-    headers = {
-        "Authorization": f"Bearer {CHAT_API_KEY}",
-        "Content-Type": "application/json",
-    }
+    headers = {"Content-Type": "application/json"}
+    if CHAT_API_KEY:
+        headers["Authorization"] = f"Bearer {CHAT_API_KEY}"
 
     request = dict(payload)
     request["stream"] = False
@@ -602,9 +597,9 @@ async def chat_generate(payload: dict) -> dict:
             raise
         except aiohttp.ClientConnectorError:
             print(
-                "CHAT CONNECT ERROR: FreeLLMAPI is not reachable at "
-                f"{CHAT_URL}. If the bot is hosted on another machine, set "
-                "FREELLM_CHAT_URL to a tunnel or host address that points here."
+                "CHAT CONNECT ERROR: the chat endpoint is not reachable at "
+                f"{CHAT_URL}. Check the host's internet connection, or set "
+                "CHAT_URL to a different OpenAI-compatible endpoint."
             )
             raise
         except (asyncio.TimeoutError, aiohttp.ClientError) as e:
@@ -1629,7 +1624,7 @@ async def on_message(message: discord.Message):
     if user_id != AXEL_ID and is_music_request(content):
         extra_instruction = MUSIC_REFUSAL_NOTE
 
-    # 💬 CHAT (FreeLLMAPI: one clean reply, no streaming edits)
+    # 💬 CHAT (Kilo Gateway: one clean reply, no streaming edits)
     try:
         async with message.channel.typing():
             reply = await chat_reply(
