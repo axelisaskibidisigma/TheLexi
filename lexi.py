@@ -40,8 +40,9 @@ sys.setswitchinterval(0.001)
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 # Chat goes directly to Kilo Gateway, the hosted upstream FreeLLMAPI was routing to.
-# Anonymous requests work (200/hour per IP); set KILO_API_KEY only if you have a key.
-CHAT_API_KEY = os.getenv("KILO_API_KEY", "")
+# Anonymous requests work (200/hour per IP). Set CHAT_API_KEY (or KILO_API_KEY)
+# only if the endpoint you use needs one.
+CHAT_API_KEY = os.getenv("CHAT_API_KEY") or os.getenv("KILO_API_KEY", "")
 
 # Primary Cloudflare credentials for image generation/editing.
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
